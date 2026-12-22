@@ -88,9 +88,41 @@ uv run $S/bench.py --help       # streaming benchmark for OpenAI-compatible endp
 
 By other people, so not copied here:
 
-- [superpowers](https://github.com/obra/superpowers)
-- [codex-plugin-cc](https://github.com/openai/codex-plugin-cc)
-- [adhd](https://github.com/UditAkhourii/adhd)
+Plugins:
+
+- [superpowers](https://github.com/obra/superpowers): a development method built from skills
+- [codex-plugin-cc](https://github.com/openai/codex-plugin-cc): Codex reviews and tasks from inside Claude Code
+- [caveman](https://github.com/JuliusBrussee/caveman): shorter answers that keep the technical facts
+- [context-mode](https://github.com/mksglu/context-mode): keeps large tool output out of the context window
+- [frontend-design](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/frontend-design): less generic-looking frontend work
+- [pyright-lsp](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/pyright-lsp): Python type checking and code navigation
+- [claude-md-management](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/claude-md-management): audits and updates `CLAUDE.md` files
+- [hookify](https://github.com/anthropics/claude-plugins-official/tree/main/plugins/hookify): creates hooks from simple markdown rules
+
+Skills:
+
+- From [mattpocock/skills](https://github.com/mattpocock/skills):
+  - `code-review`: checks a diff against the repo's standards and the spec
+  - `diagnosing-bugs`: a loop for hard bugs and slowdowns
+  - `grill-me`: a tough interview about a plan or design
+  - `grill-with-docs`: the same, and writes decision records and a glossary
+  - `tdd`: test-driven development
+- [find-skills](https://github.com/vercel-labs/skills): finds and installs other skills
+- [adhd](https://github.com/UditAkhourii/adhd): generates many ideas in parallel, then filters them
+- `de-slop` by petekp: removes AI writing patterns from text
+- `sentry-cli`: how to use the [Sentry CLI](https://cli.sentry.dev)
+
+MCP servers:
+
+- [Grafana](https://github.com/grafana/mcp-grafana): dashboards, metrics, logs and alerts
+- [Atlassian](https://github.com/atlassian/atlassian-mcp-server): Jira and Confluence
+- claude.ai connectors: Slack, Google Calendar and Miro. Figma and Pitch are added but not signed in
+
+CLI tools:
+
+- [codex](https://github.com/openai/codex): OpenAI's coding agent for the terminal
+- [herdr](https://github.com/herdrdev/herdr): runs several coding agents in one terminal and shows which one is waiting
+- [glab](https://gitlab.com/gitlab-org/cli): GitLab from the command line
 
 ## License
 
