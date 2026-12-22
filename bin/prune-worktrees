@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Remove linked git worktrees under ROOT that are idle for DAYS, clean, and fully pushed.
+# Branches are kept. Linux only (/proc, GNU stat).
+# Usage: prune-worktrees --root DIR [--dry-run] [--days N]   (or set WORKTREE_ROOT)
+set -uo pipefail
+exec </dev/null
+
+ROOT="${WORKTREE_ROOT:-}"
+DAYS=14
+DRY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1 ;;
+    --days|--root)
+      [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+      if [ "$1" = --days ]; then DAYS="$2"; else ROOT="$2"; fi
+      shift ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+[ -n "$ROOT" ] || { echo "set --root DIR or WORKTREE_ROOT" >&2; exit 2; }
+[ -d "$ROOT" ] || { echo "no such directory: $ROOT" >&2; exit 2; }
+[[ "$DAYS" =~ ^[0-9]+$ ]] || { echo "--days needs a whole number" >&2; exit 2; }
+# resolve symlinks and trailing slashes so worktree paths compare reliably
+ROOT=$(realpath -e -- "$ROOT") || exit 2
+
+now=$(date +%s)
+cutoff=$((now - DAYS * 86400))
+log() { echo "$(date '+%F %T') $*"; }
+
+# cwd of every running process, to keep worktrees with a live shell/agent in them
+mapfile -t cwds < <(for p in /proc/[0-9]*/cwd; do readlink "$p" 2>/dev/null; done | sort -u)
+
+in_use() {
+  local wt="$1" c
+  for c in "${cwds[@]}"; do
+    [[ "$c" == "$wt" || "$c" == "$wt"/* ]] && return 0
+  done
+  return 1
+}
+
+removed=0 skipped=0
+log "start root=$ROOT days=$DAYS dry_run=$DRY"
+
+while IFS= read -r -u 4 gitdir; do
+  repo=$(dirname "$gitdir")
+  main=$(git -C "$repo" rev-parse --path-format=absolute --show-toplevel 2>/dev/null) || continue
+  locked=0 wt="" outside=0
+  while IFS= read -r -u 3 line; do
+    case "$line" in
+      "worktree "*) wt="${line#worktree }"; locked=0 ;;
+      locked*) locked=1 ;;
+      "")
+        [ -z "$wt" ] || [ "$wt" = "$main" ] && { wt=""; continue; }
+        real=$(realpath -m -- "$wt")
+        if [[ "$real" != "${ROOT%/}"/* ]]; then outside=1; wt=""; continue; fi
+        if [ ! -d "$wt" ]; then wt=""; continue; fi
+        meta=$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null)
+        last=0
+        for f in "$meta/index" "$meta/HEAD" "$meta/logs/HEAD"; do
+          [ -e "$f" ] && { m=$(stat -c %Y "$f"); [ "$m" -gt "$last" ] && last=$m; }
+        done
+        age=$(( (now - last) / 86400 ))
+        if [ "$last" -ge "$cutoff" ]; then wt=""; continue; fi
+
+        reason=""
+        if [ "$locked" = 1 ]; then reason="locked"
+        elif in_use "$real"; then reason="in use by a running process"
+        elif [ -n "$(git --no-optional-locks -c status.showUntrackedFiles=normal -C "$wt" status --porcelain 2>/dev/null)" ]; then reason="uncommitted changes"
+        elif [ -z "$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)" ]; then reason="HEAD not on any remote branch"
+        fi
+
+        if [ -n "$reason" ]; then
+          log "SKIP ${age}d $wt ($reason)"; skipped=$((skipped + 1))
+        elif [ "$DRY" = 1 ]; then
+          log "WOULD-REMOVE ${age}d $wt"; removed=$((removed + 1))
+        elif git -c status.showUntrackedFiles=normal -C "$main" worktree remove "$wt" 2>&1; then
+          log "REMOVED ${age}d $wt"; removed=$((removed + 1))
+        else
+          log "FAILED ${age}d $wt"; skipped=$((skipped + 1))
+        fi
+        wt=""
+        ;;
+    esac
+  done 3< <(git -C "$repo" worktree list --porcelain 2>/dev/null; echo)
+  # prune is repo-wide, so skip it when the repo has worktrees outside ROOT
+  [ "$DRY" = 1 ] || [ "$outside" = 1 ] || git -C "$repo" worktree prune
+done 4< <(find "$ROOT" -maxdepth 4 -name .git -type d -not -path '*/.claude/worktrees/*' 2>/dev/null)
+
+log "done removed=$removed skipped=$skipped"

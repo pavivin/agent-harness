@@ -1,0 +1,7 @@
+[Unit]
+Description=Weekly English lesson from logged mistakes
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/english
+ExecStart=%h/.local/bin/claude -p "/english-lesson" --permission-mode acceptEdits --allowedTools "Read,Write,Edit,Glob,Skill"
