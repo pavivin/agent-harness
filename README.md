@@ -107,6 +107,10 @@ Skills:
   - `grill-me`: a tough interview about a plan or design
   - `grill-with-docs`: the same, and writes decision records and a glossary
   - `tdd`: test-driven development
+- From [DannyMac180/skills](https://github.com/DannyMac180/skills):
+  - `be-delusional`: rewrites a tame prompt into a 10x–100x target with a hard invariant and a proof bar
+  - `be-ambitious`: asks for a deeper version of a task, not a bigger one
+  - also `move-37`, `harness-audit`, `prompt-audit` and `modsmith`
 - [find-skills](https://github.com/vercel-labs/skills): finds and installs other skills
 - [adhd](https://github.com/UditAkhourii/adhd): generates many ideas in parallel, then filters them
 - `de-slop` by petekp: removes AI writing patterns from text
