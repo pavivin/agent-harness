@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Watch one or more GitLab MRs until each is merged, failed or needs a human.
+
+Per MR it prints `VERDICT <MERGED|FAILED|NOT_MERGED|WAITING_HUMAN|TIMEOUT|ERROR> !<iid> <url>` (every verdict
+except MERGED says "NOT merged") and a `REPORT:` block to relay. With several MRs it ends with a table and
+`ALL MERGED` or `NOT ALL MERGED: k/n merged`.
+Exit codes: 0 for every real outcome (merged, failed, not merged, waiting for a human, timeout: read the
+VERDICT lines), 4 tool error (API, bad MR reference), 143 SIGTERM.
+"""
+import argparse
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent.parent / "lib"))
+import gitlab_core as core  # noqa: E402
+
+LOG_LINES = 20
+
+
+class Terminated(Exception):
+    pass
+
+
+def _on_term(signum, frame):
+    raise Terminated()
+
+
+def out(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def stamp() -> str:
+    return time.strftime("%H:%M:%S")
+
+
+class Watch:
+    def __init__(self, ref: str, info: dict | None, error: str = "") -> None:
+        self.ref, self.info, self.error = core.scrub_url(ref), info, core.scrub_url(error)
+        self.st: dict | None = None
+        self.last_key = None
+        self.errors = self.ready_polls = self.blocked_polls = self.grace = 0
+        self.gave_up: set[int] = set()
+        self.verdict: str | None = error and "ERROR" or None
+        self.reason = "error" if error else ""
+        self.final_state = False
+
+    @property
+    def done(self) -> bool:
+        return self.verdict is not None
+
+    def label(self, multi: bool) -> str:
+        if not self.info:
+            return self.ref
+        return f"{self.info['project_path']}!{self.info['iid']}" if multi else f"!{self.info['iid']}"
+
+    def finish(self, verdict: str, reason: str, final_state: bool = True) -> None:
+        self.verdict, self.reason, self.final_state = verdict, reason, final_state
+
+
+def poll(w: Watch, args, multi: bool) -> None:
+    """One poll of one MR; sets w.verdict when the MR reached an outcome."""
+    info, label = w.info, w.label(multi)
+    try:
+        st = core.mr_status(info["url"], args.cwd, log_lines=LOG_LINES)
+        w.errors = 0
+    except core.GitlabError as e:
+        w.errors += 1
+        if w.errors >= 3:
+            w.error = str(e)
+            w.finish("ERROR", "error", False)
+        return
+    w.st = st
+    reason, pl = st["blocking_reason"], st["pipeline"] or {}
+    key = (reason, pl.get("status"), tuple(sorted(j["id"] for j in st["failed_jobs"])))
+    if key != w.last_key:
+        w.last_key = key
+        extra = f" pipeline {pl['id']} {pl['status']}" if pl else ""
+        out(f"{stamp()} {label} {reason}{extra}")
+
+    done = (core.read_state(info["host"], info["project_id"], info["iid"]) or {}).get("auto_retried_job_ids") or []
+    eligible = [j for j in st["failed_jobs"] if j["flake"] and not j["allow_failure"]
+                and j["retries"] < 1 and j["id"] not in done and j["id"] not in w.gave_up]
+    if eligible and not args.no_auto_retry:
+        res = core.retry_failed(info["url"], args.cwd, auto=True)
+        for r in res["retried"]:
+            out(f"{stamp()} {label} retried {r['name']} (flake: {r['flake']}) -> new job {r['new_job_id']}")
+        for r in res["skipped"]:
+            if r.get("error"):
+                w.gave_up.add(r["job_id"])
+                out(f"{stamp()} {label} could not retry {r['name']}: {r['reason']}")
+        if res["retried"]:
+            w.last_key = None
+            time.sleep(5)
+            return
+
+    if reason in ("merged", "post_merge_failed"):
+        pm = st["post_merge"] or {}
+        pipe = pm.get("pipeline")
+        if reason == "post_merge_failed":
+            w.finish("FAILED", reason)
+        elif args.through_deploy:
+            if pipe and pipe["status"] in core.RUNNING:
+                pass
+            elif not pipe and w.grace < 4:
+                w.grace += 1
+            else:
+                w.finish("MERGED", reason)
+        else:
+            w.finish("MERGED", reason)
+    elif reason == "pipeline_failed":
+        w.finish("FAILED", reason)
+    elif reason in ("closed", "conflict", "draft", "needs_rebase", "discussions"):
+        w.finish(st["verdict"], reason)
+    elif reason == "blocked":
+        w.blocked_polls += 1
+        if w.blocked_polls >= 3:
+            w.finish("WAITING_HUMAN", reason)
+    elif reason == "needs_approval" and not st["auto_merge"]["set"] and pl.get("status") not in core.RUNNING:
+        w.finish("WAITING_HUMAN", reason)
+    elif reason == "ready":
+        w.ready_polls += 1
+        if w.ready_polls >= 2:
+            w.finish("WAITING_HUMAN", reason)
+    if reason != "ready":
+        w.ready_polls = 0
+    if reason != "blocked":
+        w.blocked_polls = 0
+
+
+def announce(w: Watch, args, multi: bool) -> None:
+    """Print the final block of one MR: FINAL line, detail, VERDICT line, REPORT block."""
+    label = w.label(multi)
+    st = w.st
+    if w.verdict == "ERROR":
+        out(f"FINAL error: {w.error}")
+        out(core.verdict_line("ERROR", "?", w.ref, w.error))
+        return
+    if w.verdict == "TIMEOUT":
+        why = (f"merged, post-merge pipeline still running after {args.timeout:g} min" if st["state"] == "merged"
+               else f"still {w.reason} after {args.timeout:g} min")
+        out(f"FINAL timeout {label}: {why}. Run the watcher again or report the status to the user.")
+    else:
+        post = " post-merge" if w.reason == "post_merge_failed" else ""
+        out(f"FINAL{post} {w.reason} {label}: {st['next_action']}")
+        manual = (st["post_merge"] or {}).get("manual_jobs") if w.reason == "merged" else None
+        if manual:
+            out(f"Manual jobs waiting: {', '.join(manual)}")
+        for line in core.detail_lines(st, tail_lines=LOG_LINES):
+            out(line)
+    merged = st["state"] == "merged"
+    if w.verdict != "TIMEOUT":
+        vreason = w.reason
+    elif merged:
+        vreason = "post-merge pipeline still running (timeout)"
+    else:
+        vreason = f"timeout, still {w.reason}"
+    out(core.verdict_line(w.verdict, st["iid"], st["url"], vreason, merged=merged))
+    why = vreason if w.verdict == "TIMEOUT" else ""
+    out(core.build_report(st, w.verdict, why))
+
+
+def save_state(w: Watch, args) -> None:
+    if not w.info:
+        return
+    fields: dict = {"watcher_pid": None}
+    if w.final_state:
+        fields["final"] = True
+    if w.st:
+        fields["verdict"] = w.verdict or w.st["verdict"]
+        old = core.read_state(w.info["host"], w.info["project_id"], w.info["iid"]) or {}
+        why = ("post-merge pipeline still running (timeout)" if w.st["state"] == "merged"
+               else f"timeout, still {w.reason}") if w.verdict == "TIMEOUT" else ""
+        fields["report"] = core.build_report(w.st, fields["verdict"], why)
+        if old.get("verdict") != fields["verdict"] or (w.final_state and not old.get("final")):
+            fields["updated_at"] = core.now_iso()
+    core.write_state(w.info["host"], w.info["project_id"], w.info["iid"], **fields)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("mr", nargs="+", help="MR URL, !N, N, group/proj!N or branch (one or several)")
+    ap.add_argument("--cwd", default=os.getcwd())
+    ap.add_argument("--timeout", type=float, default=90, help="minutes")
+    ap.add_argument("--interval", type=float, default=30, help="seconds")
+    ap.add_argument("--through-deploy", action="store_true")
+    ap.add_argument("--no-auto-retry", action="store_true")
+    args = ap.parse_args()
+    args.cwd = os.path.abspath(args.cwd)
+    signal.signal(signal.SIGTERM, _on_term)
+
+    watches: list[Watch] = []
+    for ref in args.mr:
+        try:
+            info = core.resolve_mr(ref, args.cwd)
+            core.write_state(info["host"], info["project_id"], info["iid"], watcher_pid=os.getpid(), final=False)
+            watches.append(Watch(ref, info))
+        except Exception as e:
+            msg = str(e) if isinstance(e, core.GitlabError) else f"{type(e).__name__}: {e}"
+            watches.append(Watch(ref, None, msg))
+    multi = len(watches) > 1
+    deadline = time.monotonic() + args.timeout * 60
+    announced: set[int] = set()
+    code = 0
+    try:
+        while True:
+            for n, w in enumerate(watches):
+                if not w.done:
+                    try:
+                        poll(w, args, multi)
+                    except core.GitlabError as e:
+                        w.error = str(e)
+                        w.finish("ERROR", "error", False)
+                    except Terminated:
+                        raise
+                    except Exception as e:
+                        w.error = core.scrub_url(f"{type(e).__name__}: {e}")
+                        w.finish("ERROR", "error", False)
+                if w.done and n not in announced:
+                    announced.add(n)
+                    announce(w, args, multi)
+            pending = [w for w in watches if not w.done]
+            if not pending:
+                break
+            if time.monotonic() >= deadline:
+                for n, w in enumerate(watches):
+                    if w.done:
+                        continue
+                    if w.st:
+                        w.finish("TIMEOUT", w.st["blocking_reason"], False)
+                    else:
+                        w.error = "no status received before the timeout"
+                        w.finish("ERROR", "error", False)
+                    announce(w, args, multi)
+                break
+            time.sleep(args.interval)
+    except Terminated:
+        out("FINAL terminated " + " ".join(w.label(multi) for w in watches if not w.done))
+        code = 143
+    finally:
+        for w in watches:
+            try:
+                save_state(w, args)
+            except Exception as e:
+                print(f"could not update state: {e}", file=sys.stderr)
+    if code:
+        return code
+    if multi:
+        rows = [core.error_row(w.ref, w.error) if w.verdict == "ERROR"
+                else {**core.result_row(w.st), "verdict": w.verdict} for w in watches]
+        out("")
+        for line in core.table_lines(rows):
+            out(line)
+        out(core.summary_line(rows))
+    return 4 if any(w.verdict == "ERROR" for w in watches) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

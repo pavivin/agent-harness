@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""PreToolUse gate for the gitlab-mr `set_auto_merge` MCP tool (env GITLAB_MR_LIB overrides <plugin>/lib).
+
+Policy: auto-merge into main/master or an unknown target -> ask. So does any other target that GitLab reports
+protected, unless it is listed in GITLAB_MR_ALLOWED_PROTECTED (comma separated; main/master are ignored there).
+Allowed targets need >= 1 approval, none left, and no failed job or pipeline (a running pipeline is fine:
+auto-merge waits).
+The MR is resolved only from tool_input (full MR URL or cwd, as the server does), never the hook cwd.
+Light status (no trace fetches, no refetch sleeps) under an internal deadline of DEADLINE_S seconds
+(env GITLAB_MR_GATE_DEADLINE, default 15; the hook timeout is 30).
+A relative cwd without a full MR URL -> ask. Any error, expired deadline or missing gitlab_core -> ask, never allow. Ask is a JSON permissionDecision; allow is
+no output.
+"""
+
+import sys
+
+# Printed when anything at all fails: a hook that dies without output lets the merge go on.
+FALLBACK = ('{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", '
+            '"permissionDecisionReason": "gitlab-mr (ask): auto-merge: the merge guard failed"}}')
+
+try:
+    import json
+    import math
+    import os
+    import re
+    import signal
+except BaseException:
+    print(FALLBACK)
+    sys.exit(0)
+
+TOOL_RE = re.compile(r"gitlab-mr.*__set_auto_merge$")
+PROTECTED = ("main", "master")
+FAILED = ("failed", "canceled", "canceling")
+DEFAULT_DEADLINE_S = 15.0
+MAX_DEADLINE_S = 25.0  # the hook timeout is 30, and a timed-out hook does not ask
+
+
+def deadline_s() -> float:
+    try:
+        value = float(os.environ.get("GITLAB_MR_GATE_DEADLINE") or DEFAULT_DEADLINE_S)
+    except ValueError:
+        return DEFAULT_DEADLINE_S
+    return value if math.isfinite(value) and 0 < value <= MAX_DEADLINE_S else DEFAULT_DEADLINE_S
+
+
+class Expired(Exception):
+    pass
+
+
+def _expire(signum, frame):
+    raise Expired(f"no answer within {deadline_s():g} s")
+
+
+def load_core():
+    lib = os.environ.get("GITLAB_MR_LIB") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
+    sys.path.insert(0, lib)
+    import gitlab_core
+    return gitlab_core
+
+
+def decide(tool_input: dict):
+    """Return (decision, reason): decision is 'allow' or 'ask'."""
+    try:
+        core = load_core()
+    except Exception as e:
+        return "ask", f"auto-merge: cannot load gitlab_core ({type(e).__name__}: {e})"
+    ref = str(tool_input.get("mr") or "")
+    given_cwd = str(tool_input.get("cwd") or "")
+    cwd = core.action_cwd(ref, given_cwd)
+    if cwd is None:
+        return "ask", f"auto-merge: {core.NEED_REF} (got mr={core.scrub_url(ref)!r}, cwd={given_cwd!r})"
+    limit = deadline_s()
+    old = signal.signal(signal.SIGALRM, _expire)
+    signal.setitimer(signal.ITIMER_REAL, limit + 2)
+    try:
+        core.set_deadline(limit)
+        st = core.mr_status(ref, cwd, track=False, light=True)
+        approvals = st.get("approvals") or {}
+        given, left = int(approvals.get("given") or 0), int(approvals.get("left") or 0)
+        target = st.get("target_branch")
+        pipeline = st.get("pipeline") or {}
+        pipe = pipeline.get("status")
+        url = st.get("url")
+        stale = bool(st.get("stale_pipeline"))
+        failed = not stale and (pipe in FAILED
+                                or any(not j.get("allow_failure") for j in st.get("failed_jobs") or []))
+        if st.get("pipeline_error"):
+            return "ask", f"auto-merge: {st['pipeline_error']} on {url}"
+        if not target:
+            return "ask", f"auto-merge: unknown target branch on {url}"
+        if target in PROTECTED:
+            return "ask", f"auto-merge to {target}: {url} ({given} approvals)"
+        allowed = [b.strip() for b in os.environ.get("GITLAB_MR_ALLOWED_PROTECTED", "").split(",")]
+        if target not in allowed:
+            try:
+                protected = core.branch_protected(st["host"], st["project_id"], target, cwd)
+            except Exception as e:
+                return "ask", f"auto-merge to {target}: cannot read whether the branch is protected ({e})"
+            if protected:
+                return "ask", f"auto-merge to protected branch {target}: {url} ({given} approvals)"
+        if failed:
+            return "ask", f"auto-merge: pipeline {pipe} on {url}"
+        if approvals.get("error"):
+            return "ask", f"auto-merge: approvals could not be read on {url} ({approvals['error']})"
+        if given < 1:
+            return "ask", f"auto-merge: no reviewer approval yet on {url} (0 approvals)"
+        if left > 0:
+            return "ask", f"auto-merge: {left} approval(s) still missing on {url} ({given} given)"
+        return "allow", ""
+    except Exception as e:
+        return "ask", f"auto-merge: cannot verify the MR ({type(e).__name__}: {e})"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def main() -> int:
+    try:
+        data = json.load(sys.stdin)
+        if not isinstance(data, dict):
+            raise ValueError("input is not an object")
+        tool_input = data.get("tool_input") or {}
+        if isinstance(tool_input, str):
+            tool_input = json.loads(tool_input)
+        name = data.get("tool_name") or data.get("tool") or ""
+        if not TOOL_RE.search(name) or tool_input.get("unset") in (True, "true", "True"):
+            decision, reason = "allow", ""
+        else:
+            decision, reason = decide(tool_input)
+    except Exception as e:
+        decision, reason = "ask", f"auto-merge: bad hook input ({e})"
+    if decision != "allow":
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                                 "permissionDecisionReason": f"gitlab-mr (ask): {reason}"}}))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException:
+        print(FALLBACK)
+    sys.exit(0)

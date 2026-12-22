@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Stop hook: block session end while a tracked MR in this cwd needs the agent (env GITLAB_MR_LIB overrides <plugin>/lib).
+
+Reads only the state dir (no API calls). Needs action: (a) a final state with a `verdict` the user was not
+told yet: the stored `report` goes into the reason; (b) pipeline_failed, or an open MR whose watcher is dead.
+Both only when not yet notified since the last status change (notified_at < updated_at). Marks notified_at.
+With `transcript_path`, (a) is skipped when the last assistant message already names the MR and the verdict.
+Old state files without `verdict` are never treated as final results. A state whose cwd is not a git root (cwd_is_repo false) matches only the exact hook cwd. Any error or missing gitlab_core -> exit 0 silently.
+Blocks with {"decision": "block", "reason": ...}.
+"""
+
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+OPEN_REASONS = {
+    "pipeline_running", "auto_merge_pending", "ready", "unchecked", "needs_approval", "discussions",
+    "draft", "conflict", "needs_rebase", "blocked",
+}
+OPEN_TODO = {
+    "needs_approval": "needs a reviewer approval: tell the user which MR to approve",
+    "discussions": "unresolved discussions: tell the user which threads to resolve",
+    "draft": "the MR is a draft: tell the user it must be marked ready",
+    "conflict": "merge conflicts: resolve and push, or tell the user",
+    "needs_rebase": "behind the target branch: call rebase, or tell the user",
+    "blocked": "blocked by GitLab: tell the user to check the MR page",
+}
+NEGATED_MERGED = re.compile(
+    r"(?:\bnot\b|n['\u2019]t\b|\bnever\b|\bcannot\b|\byet[ \t]+to\b)(?:[ \t*_]+\w+){0,3}?[ \t*_]+merged\b"
+    r"|\bmerged\b[ \t]*[:=?]?[ \t*_]*(?:no\b|not yet\b)|\b(?:unmerged|not_merged)\b", re.I)
+MAX_AGE = timedelta(hours=24)
+
+
+def load_core():
+    lib = os.environ.get("GITLAB_MR_LIB") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
+    sys.path.insert(0, lib)
+    import gitlab_core
+    return gitlab_core
+
+
+def parse(ts):
+    if not ts:
+        return None
+    d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def same_repo(state_cwd, hook_cwd, exact: bool = False) -> bool:
+    if not state_cwd or not hook_cwd:
+        return False
+    a, b = os.path.realpath(state_cwd), os.path.realpath(hook_cwd)
+    return b == a or (not exact and b.startswith(a.rstrip(os.sep) + os.sep))
+
+
+def last_assistant_text(path, tail: int = 200_000) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - tail))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (OSError, TypeError):
+        return ""
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("message") if isinstance(e, dict) else None
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        text = "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+        if text.strip():
+            return text
+    return ""
+
+
+def already_reported(s: dict, text: str) -> bool:
+    mention = rf"!{re.escape(str(s.get('iid')))}(?!\d)"
+    if not text or not re.search(mention, text):
+        return False
+    if s.get("verdict") == "MERGED":
+        # Judge the lines that name this MR when they say anything about merging, else the whole message.
+        own = "\n".join(x for x in text.splitlines() if re.search(mention, x) and re.search("merged", x, re.I))
+        if NEGATED_MERGED.search(own or text):
+            return False
+    word = {"MERGED": r"\bmerged\b", "FAILED": r"\bfailed\b", "NOT_MERGED": r"\bnot\s+merged\b"}.get(
+        str(s.get("verdict")), r"\b" + re.escape(str(s.get("verdict")).lower().replace("_", " ")) + r"\b")
+    return re.search(word, text, re.I) is not None
+
+
+def final_result(s: dict):
+    verdict = s.get("verdict")
+    if not verdict:
+        return None
+    report = s.get("report") or f"verdict {verdict}"
+    return (f"VERDICT {verdict}\n{report}\n"
+            "Tell the user this result now: merged yes/no, failed job/stage/reason, next action.")
+
+
+def needs_action(s: dict, now: datetime):
+    reason = s.get("blocking_reason")
+    notified, updated = parse(s.get("notified_at")), parse(s.get("updated_at"))
+    if notified is not None and (updated is None or notified >= updated):
+        return None
+    if reason == "pipeline_failed":
+        return "pipeline failed: read the failed jobs, call retry_failed only for flakes, else fix"
+    if reason in OPEN_REASONS and not alive(s.get("watcher_pid")):
+        return OPEN_TODO.get(
+            reason, "no watcher running: start one with watch_command (Bash run_in_background) or report status")
+    return None
+
+
+def main() -> int:
+    data = json.load(sys.stdin)
+    if not isinstance(data, dict) or data.get("stop_hook_active"):
+        return 0
+    cwd = data.get("cwd") or os.getcwd()
+    core = load_core()
+    now = datetime.now(timezone.utc)
+    lines, marks = [], []
+    for s in core.list_states():
+        if not same_repo(s.get("cwd"), cwd, exact=s.get("cwd_is_repo") is False):
+            continue
+        tracked = parse(s.get("tracked_at"))
+        if tracked is None or now - tracked > MAX_AGE:
+            continue
+        if s.get("final"):
+            notified, updated = parse(s.get("notified_at")), parse(s.get("updated_at"))
+            if notified is not None and (updated is None or notified >= updated):
+                continue
+            todo = final_result(s)
+            if todo:
+                marks.append(s)
+                if not already_reported(s, last_assistant_text(data.get("transcript_path"))):
+                    lines.append(f"- {s.get('url') or s.get('ref')}: {todo}")
+            continue
+        todo = needs_action(s, now)
+        if todo and s.get("verdict") in ("FAILED", "TIMEOUT", "ERROR") and s.get("report"):
+            todo = f"{todo}\n{final_result(s)}"
+        if todo:
+            lines.append(f"- {s.get('url') or s.get('ref')}: {todo}")
+            marks.append(s)
+    if not marks:
+        return 0
+    stamp = now.isoformat()
+    for s in marks:
+        core.write_state(s["host"], s["project_id"], s["iid"], notified_at=stamp)
+    if not lines:
+        return 0
+    reason = "Tracked GitLab MRs need attention before you stop:\n" + "\n".join(lines)
+    print(json.dumps({"decision": "block", "reason": reason}))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit(0)

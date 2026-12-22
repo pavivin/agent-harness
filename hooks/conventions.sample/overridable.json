@@ -1,0 +1,4 @@
+{
+ "generated-files": "Don't commit generated files by hand; change the generator and run it again.",
+ "type-hints": "Add type hints to new public functions."
+}

@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Fake glab for tests/test-gitlab-mr.sh. Only `glab api --hostname H [-X M] [-F k=v] PATH` and `glab config get host`.
+
+Env: FAKE_GLAB_HOST = answer of `config get host` (unset: exit 1); FAKE_GLAB_HOSTS = file that gets every
+--hostname value; FAKE_GLAB_ROUTES = JSON file {"METHOD path[?query]": response}; FAKE_GLAB_LOG = file for write calls.
+A route is looked up by full path with query first, then without the query. A response is JSON
+(printed), {"__text": "..."} (printed raw), {"__hex": "..."} (raw bytes),
+{"__status": N, "__message": "..."} (exit 1, HTTP N on
+stderr) or {"__seq": [r1, r2, ...]} (the n-th call to this route gets r_n, the last one repeats).
+Unknown routes answer HTTP 404. Non-GET calls are appended to FAKE_GLAB_LOG as "METHOD path k=v ...".
+"""
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+if args == ["config", "get", "host"]:
+    if not os.environ.get("FAKE_GLAB_HOST"):
+        sys.exit(1)
+    print(os.environ["FAKE_GLAB_HOST"])
+    sys.exit(0)
+if not args or args[0] != "api":
+    print("fake glab: only `api` is supported", file=sys.stderr)
+    sys.exit(2)
+method, fields, path, i = "GET", [], None, 1
+while i < len(args):
+    a = args[i]
+    if a == "--hostname":
+        if os.environ.get("FAKE_GLAB_HOSTS"):
+            with open(os.environ["FAKE_GLAB_HOSTS"], "a") as f:
+                f.write(args[i + 1] + "\n")
+        i += 2
+        continue
+    if a == "-X":
+        method, i = args[i + 1], i + 2
+        continue
+    if a == "-F":
+        fields.append(args[i + 1])
+        i += 2
+        continue
+    path, i = a, i + 1
+routes_file = os.environ["FAKE_GLAB_ROUTES"]
+routes = json.load(open(routes_file))
+if method != "GET":
+    with open(os.environ["FAKE_GLAB_LOG"], "a") as f:
+        f.write(" ".join([method, path, *fields]) + "\n")
+key = f"{method} {path}"
+if key not in routes:
+    key = f"{method} {path.split('?')[0]}"
+if key not in routes:
+    print(f"HTTP 404 {key}", file=sys.stderr)
+    sys.exit(1)
+resp = routes[key]
+if isinstance(resp, dict) and "__seq" in resp:
+    counter = routes_file + ".count." + "".join(c if c.isalnum() else "_" for c in key)
+    n = int(open(counter).read()) if os.path.exists(counter) else 0
+    open(counter, "w").write(str(n + 1))
+    resp = resp["__seq"][min(n, len(resp["__seq"]) - 1)]
+if isinstance(resp, dict) and "__status" in resp:
+    print(f"HTTP {resp['__status']} {resp.get('__stderr', '')}", file=sys.stderr)
+    print(json.dumps({"message": resp.get("__message", "error")}))
+    sys.exit(1)
+if isinstance(resp, dict) and "__hex" in resp:
+    sys.stdout.buffer.write(bytes.fromhex(resp["__hex"]))
+elif isinstance(resp, dict) and "__text" in resp:
+    sys.stdout.write(resp["__text"])
+else:
+    print(json.dumps(resp))

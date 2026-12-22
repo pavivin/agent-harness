@@ -1,6 +1,6 @@
 ---
 name: inference-optimisation
-description: Measurement method for LLM/speech inference optimisation campaigns - ceilings first, one change per experiment, control/candidate/control, ledger.jsonl, plateau rule, qualification. Includes bench.py (OpenAI-compatible streaming bench), ceiling.py (roofline floors), queue.sh (serialize GPU jobs), mem.sh (GPU memory snapshot). Use when tuning vLLM/SGLang/engine configs, benchmarking a serving change, or judging whether an optimisation is real.
+description: Measurement method for LLM inference optimisation campaigns - ceilings first, one change per experiment, control/candidate/control, ledger.jsonl, plateau rule, qualification. Includes bench.py (OpenAI-compatible streaming bench), ceiling.py (roofline floors), queue.sh (serialize GPU jobs), mem.sh (GPU memory snapshot). Use when tuning vLLM/SGLang/engine configs, benchmarking a serving change, or judging whether an optimisation is real.
 ---
 
 # Inference optimisation: the method
@@ -54,7 +54,6 @@ ledger-ready JSON line; add the decision fields:
 ```
 
 - Never edit or delete ledger lines; a correction is a new line that references the old one.
-- Copy ledger lines, medians and configs (never prompts) to a share folder for reviewers.
 
 ## 5. Qualification (before calling a win)
 
@@ -69,7 +68,7 @@ ledger-ready JSON line; add the decision fields:
 ## 6. Data rules
 
 - Benchmarks use synthetic prompts only (`bench.py` generates them). Never send production
-  prompts, user conversations, logs or audio to any external model.
+  prompts, user data or logs to any external model.
 - Measurements on prod data run inside the cluster; only aggregates leave it.
 
 ## Scripts (`scripts/`)

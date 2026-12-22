@@ -1,0 +1,7 @@
+{
+  "name": "agent-harness",
+  "version": "0.1.0",
+  "description": "Subagents and skills for backend and LLM inference work with Claude Code.",
+  "license": "MIT",
+  "repository": "https://github.com/pavivin/agent-harness"
+}

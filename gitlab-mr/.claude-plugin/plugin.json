@@ -1,0 +1,7 @@
+{
+  "name": "gitlab-mr",
+  "version": "0.1.0",
+  "description": "GitLab merge request monitor: one-call MR status, idempotent auto-merge behind a guard hook, flaky-job retry, a background watcher and a Stop hook so an agent does not go silent on a failed pipeline.",
+  "keywords": ["gitlab", "merge-request", "ci", "mcp"],
+  "license": "MIT"
+}

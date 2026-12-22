@@ -1,6 +1,6 @@
 ---
 name: critical-review
-description: Use when reviewing a feature branch, diff, or merge request in a critical Python backend service (payments, billing, webhooks, queue consumers, LLM proxy, async APIs) before merge, or when asked to apply review findings with --fix. Default target branch is develop.
+description: Use when reviewing a feature branch, diff, or merge request in a critical Python backend service (side effects, webhooks, queue consumers, async APIs) before merge, or when asked to apply review findings with --fix. Default target branch is develop.
 metadata:
   author: pavivin
   version: 1.0.0
@@ -8,7 +8,7 @@ metadata:
 
 # Critical Review
 
-Review for services where a bug means lost money, a double refund, a hung worker, or a broken mobile client. There are three questions:
+Review for services where a bug means lost data, a duplicated side effect, a hung worker, or a broken client. There are three questions:
 1. Does the code do what its description and its own code say it does?
 2. Is it stable under failure?
 3. Is it small and readable?

@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""PostToolUse hook: push the agent to watch an MR with mr-watch instead of guessing or hand-rolled polling.
+
+After `glab mr create|merge`, `git push` (non-main branch) and MCP set_auto_merge|retry_failed|rebase it
+adds context: start mr-watch now and relay its REPORT. After a glab polling loop it points at mr-watch
+(once per session). Reads stdin only, no network. Any error -> exit 0 silently.
+"""
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+MR_URL = re.compile(r"https?://[^\s\"'<>]+/-/merge_requests/\d+")
+MR_NEW = re.compile(r"merge_requests/new")
+MCP_TOOL = re.compile(r"^mcp__.*gitlab-mr.*__(set_auto_merge|retry_failed|rebase)$")
+CREATE = re.compile(r"\bglab\s+mr\s+(create|merge)\b")
+PUSH = re.compile(r"\bgit\s+push\b")
+MAIN_REF = re.compile(r"(?<![\w/.-])(main|master)(?![\w.-])")
+POLL = re.compile(r"\bglab\s+(ci\s+(status|view)|mr\s+view)\b")
+LOOPY = re.compile(r"\b(while|until|for|sleep|watch)\b|--live")
+# The only MR references that go into a suggested shell command: URL, !N or N, group/proj!N, branch name.
+SAFE_REF = re.compile(r"https?://[A-Za-z0-9.-]+(?::\d+)?(?:/[A-Za-z0-9_.-]+)+/-/merge_requests/\d+"
+                      r"|!?\d+"
+                      r"|(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)+[A-Za-z0-9_.-]+!\d+"
+                      r"|[A-Za-z0-9_][A-Za-z0-9_./-]*", re.ASCII)
+
+
+def plugin_root() -> str:
+    return os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def response_text(resp) -> str:
+    if isinstance(resp, str):
+        return resp
+    if isinstance(resp, dict):
+        return "\n".join(str(resp.get(k) or "") for k in ("stdout", "stderr", "output", "text"))
+    if isinstance(resp, list):
+        return "\n".join(response_text(r) for r in resp)
+    return ""
+
+
+def watch_shell(ref: str) -> str:
+    ref = re.sub(r"(://)[^/\s\"'<>]*@", r"\1", ref)  # no URL credentials in the output
+    arg = shlex.quote(ref) if SAFE_REF.fullmatch(ref) else '"<MR URL>"'
+    script = shlex.quote(f"{plugin_root()}/scripts/mr-watch")
+    return f'{script} {arg} --cwd "$PWD" --through-deploy'
+
+
+def watch_instruction(ref: str = "") -> str:
+    cmd = watch_shell(ref)
+    return (f"Start the MR watcher now with Bash run_in_background: {cmd}. Do not hand-roll glab loops. "
+            "When it exits, relay its VERDICT line and REPORT block to the user (merged yes/no, failed job, next action). "
+            "Never write 'all done/merged/passed' without it.")
+
+
+def seen_before(data: dict, key: str) -> bool:
+    base = os.environ.get("GITLAB_MR_STATE_DIR")
+    root = Path(base) if base else Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "gitlab-mr"
+    sid = re.sub(r"[^\w.-]", "_", str(data.get("session_id") or "nosession"))
+    mark = root / "nudges" / f"{sid}-{re.sub(r'[^A-Za-z0-9]', '_', key)[:80]}"
+    if mark.exists():
+        return True
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.touch()
+    return False
+
+
+def decide(data: dict):
+    tool = data.get("tool_name") or ""
+    tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    out = response_text(data.get("tool_response"))
+    if MCP_TOOL.match(tool):
+        urls = MR_URL.findall(out)
+        return watch_instruction(str(tin.get("mr") or "") or (urls[0] if urls else ""))
+    if tool != "Bash":
+        return None
+    cmd = str(tin.get("command") or "")
+    if "mr-watch" in cmd:
+        return None
+    urls = MR_URL.findall(out)
+    if CREATE.search(cmd) or (PUSH.search(cmd) and not MAIN_REF.search(cmd)):
+        if urls:
+            return watch_instruction(urls[-1])
+        if CREATE.search(cmd):
+            return watch_instruction()
+        if MR_NEW.search(out):
+            return ("Branch pushed and no MR exists yet. Open the MR (glab mr create), then watch it: "
+                    + watch_instruction())
+        return None
+    if POLL.search(cmd) and LOOPY.search(cmd):
+        if seen_before(data, "poll"):
+            return None
+        return ("Use mr-watch instead of polling glab ci/mr yourself: it reports the head pipeline, the failed "
+                "job and a final VERDICT. Start it with Bash run_in_background: "
+                + watch_shell(""))
+    return None
+
+
+def main() -> int:
+    data = json.load(sys.stdin)
+    if not isinstance(data, dict):
+        return 0
+    text = decide(data)
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit(0)

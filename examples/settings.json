@@ -20,6 +20,12 @@
         "hooks": [
           { "type": "command", "command": "bash ~/.claude/hooks/lefthook-guard.sh session", "timeout": 10 }
         ]
+      },
+      {
+        "matcher": "startup|resume|compact|clear|fork",
+        "hooks": [
+          { "type": "command", "command": "bash ~/.claude/hooks/conventions-inject.sh", "timeout": 5 }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -43,6 +49,38 @@
         "matcher": "mcp__claude_ai_Slack__slack_send_message|mcp__claude_ai_Slack__slack_schedule_message",
         "hooks": [
           { "type": "command", "command": "bash ~/.claude/hooks/block-slack-dm.sh" }
+        ]
+      },
+      {
+        "matcher": "mcp__.*__execute_sql",
+        "hooks": [
+          { "type": "command", "command": "python3 ~/.claude/hooks/bq-cost-guard.py", "timeout": 10, "onFailure": "block" }
+        ]
+      },
+      {
+        "matcher": "mcp__.*[Ss][Tt][Aa][Tt][Ss][Ii][Gg].*__.*",
+        "hooks": [
+          { "type": "command", "command": "python3 ~/.claude/hooks/statsig-readonly.py", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          { "type": "command", "command": "bash ~/.claude/hooks/ruff-check.sh", "timeout": 20 }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|Bash",
+        "hooks": [
+          { "type": "command", "command": "bash ~/.claude/hooks/conventions-check.sh", "timeout": 30 }
+        ]
+      },
+      {
+        "matcher": "mcp__.*__execute_sql",
+        "hooks": [
+          { "type": "command", "command": "python3 ~/.claude/hooks/bq-cost-guard.py", "timeout": 10 }
         ]
       }
     ]

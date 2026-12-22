@@ -19,7 +19,7 @@ Apply to changed lines. Each item: what to look for → minimal fix.
 **Retries**
 - Only transient errors (connect, timeout, 429, 5xx), bounded attempts, backoff, `reraise=True`, log before sleep. Use repo's tenacity decorator/helper.
 - Count worst case: nested retries multiply (tenacity × inner loop × caller retry). Flag >~5 total upstream calls per request.
-- Never retry non-idempotent write (POST refund/charge, INCR counter) without idempotency key.
+- Never retry non-idempotent write (POST that creates something, INCR counter) without idempotency key.
 - Never retry a stream after content was yielded to client.
 - `except Exception` retry loop without `raise_for_status` → HTTP errors count as success.
 - Retry loop exhausts silently → side effect lost with no log/raise.
@@ -29,16 +29,16 @@ Apply to changed lines. Each item: what to look for → minimal fix.
 - Check-then-insert needs unique index or `on_conflict_do_*`.
 - One commit per logical operation via the repo's transaction helper. Commit inside loop = partial state.
 - Side effect (external call) vs DB commit ordering: what happens when the call fails after commit, or commit fails after call? If unclear → Question.
-- Concurrent writes to same row: version column / `with_for_update` if the diff introduces read-modify-write on money/entitlements.
+- Concurrent writes to same row: version column / `with_for_update` if the diff introduces read-modify-write on balances or other shared state.
 
 **Error handling**
-- No bare `except:`, no `except Exception: pass`, no log-and-continue for failures that change money/state.
+- No bare `except:`, no `except Exception: pass`, no log-and-continue for failures that change state.
 - `logger.exception` (traceback → Sentry) for real errors; `warning` only for recovered ones.
 - `raise` not `raise exc`; domain exception, not string-matched messages.
 - No `assert` on runtime/external data (stripped under `-O`).
 
 **Async**
-- No sync I/O in `async def`: `requests`, sync SDK (GCS, Firebase, kube), `time.sleep`, `socket.getaddrinfo`, file I/O on big files → `asyncio.to_thread` with timeout, or async client.
+- No sync I/O in `async def`: `requests`, sync cloud or cluster SDKs, `time.sleep`, `socket.getaddrinfo`, file I/O on big files → `asyncio.to_thread` with timeout, or async client.
 - `asyncio.gather` over user-sized input → bounded (`Semaphore`, repo setting); decide `return_exceptions` per spec.
 - Reuse pooled client; never create client per call.
 - Streams closed on every exit path (`aclose()`, `async with`); fire-and-forget tasks keep strong ref and are drained on shutdown.
@@ -56,7 +56,7 @@ Apply to changed lines. Each item: what to look for → minimal fix.
 - Inbound and third-party payloads validated at the edge (pydantic `model_validate`, marshmallow schema), not `dict['key']`/`cast()`. Parse only needed fields (tolerant reader), strict on types (`list[str]` so `in` isn't substring match).
 - LLM/upstream output: `model_validate_json`, never `model_construct`; handle `content is None`.
 - Migrations: new columns nullable or with default; indexes `CONCURRENTLY`; no destructive change in same release as code reading it.
-- Streaming: never silently empty; relay upstream `finish_reason`; terminate with `[DONE]`.
+- Streaming: never silently empty; end with an explicit end or error event.
 
 ## 4. Security / PII
 - Never log headers, tokens, request bodies with credentials, emails, user texts (log counts/ids instead).
@@ -79,7 +79,7 @@ Apply to changed lines. Each item: what to look for → minimal fix.
 - Soft limit ~30 lines per new function; >80 always flag. Nesting >2 levels → early return / extract.
 - Duplicated blocks (primary vs secondary call) → one helper parameterized by the difference.
 - Public entry point first, private helpers below. No cross-module calls to `_private` methods.
-- Comments: flag comments restating code (`# get the ids`, `# loop over items`, `# Handle refund`). Keep only *why* comments (non-obvious constraint, upstream quirk, ticket link).
+- Comments: flag comments restating code (`# get the ids`, `# loop over items`). Keep only *why* comments (non-obvious constraint, upstream quirk, ticket link).
 - Names state intent; no unused vars (`attempt`), no magic numbers/URLs inline → settings.
 - Full type hints on new functions (repo mypy config); no bare `# type: ignore`.
 - Imports at module top (unless repo documents exception).
